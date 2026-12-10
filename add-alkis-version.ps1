@@ -22,6 +22,14 @@
 .PARAMETER DryRun
     Nur anzeigen, was passieren wuerde; nichts schreiben.
 
+.PARAMETER SourceRegistry
+    Quell-Registry, in der die Images vor dem Anlegen gesucht werden. docker.archikart.de ist nur ein
+    Spiegel, der Images erst beim ersten Pull kopiert - daher wird hier die Quelle geprueft.
+    Standard: nexus01.archikart.de:6000. Voraussetzung: docker login fuer diese Registry.
+
+.PARAMETER SkipImageCheck
+    Die Pruefung der Images ueberspringen (z.B. wenn die Images erst spaeter gebaut werden).
+
 .EXAMPLE
     .\add-alkis-version.ps1 -Version 82
 .EXAMPLE
@@ -34,7 +42,11 @@ param(
 
     [string]$Description,
 
-    [switch]$DryRun
+    [switch]$DryRun,
+
+    [string]$SourceRegistry = 'nexus01.archikart.de:6000',
+
+    [switch]$SkipImageCheck
 )
 
 $ErrorActionPreference = 'Stop'
@@ -132,6 +144,35 @@ $yml = Read-Text $srcYml.FullName
 $yml = $yml -replace "(image:\s*\S+):4\.$srcMinor\b", "`${1}:$full"
 if ($yml -notmatch [regex]::Escape(":$full")) { throw "Image-Tag in $($srcYml.Name) konnte nicht umgestellt werden." }
 Write-Host "Compose: Vorlage $($srcYml.Name)"
+
+# --- Images in der Quell-Registry pruefen (vor dem ersten Schreiben) ---------------------------
+if ($SkipImageCheck) {
+    Write-Warning 'Image-Pruefung uebersprungen (-SkipImageCheck).'
+} else {
+    if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
+        throw 'docker nicht gefunden - Image-Pruefung nicht moeglich (ggf. -SkipImageCheck).'
+    }
+    # image: <host>/<pfad>:<tag>  ->  <SourceRegistry>/<pfad>:<tag>
+    $images = [regex]::Matches($yml, '(?m)^\s*image:\s*["'']?([^\s"'']+)') | ForEach-Object { $_.Groups[1].Value }
+    $missing = @()
+    foreach ($img in $images) {
+        $ref = $SourceRegistry + '/' + ($img -replace '^[^/]+/', '')
+        # cmd /c, damit stderr von docker unter PS 5.1 keine Fehler-Records erzeugt
+        $out = cmd /c "docker manifest inspect --insecure $ref 2>&1"
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "  Image vorhanden: $ref"
+        } else {
+            Write-Host "  Image FEHLT:     $ref" -ForegroundColor Red
+            Write-Host "    $(($out | Select-Object -First 1))"
+            $missing += $ref
+        }
+    }
+    if ($missing.Count -gt 0) {
+        throw "$($missing.Count) Image(s) nicht in $SourceRegistry gefunden - nichts geschrieben. " +
+              "Bei Anmeldefehler: docker login $SourceRegistry. Pruefung abschalten: -SkipImageCheck."
+    }
+}
+
 Write-Text $ymlPath $yml
 
 # --- 2. archikart-templates.json (v2): neuester Eintrag oben ----------------------------------
